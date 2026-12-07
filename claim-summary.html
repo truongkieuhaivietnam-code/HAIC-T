@@ -177,7 +177,7 @@
 <header>
   <h1>TỔNG HỢP KHỐI LƯỢNG CLAIM HÀNG THÁNG<br>
   <span style="font-weight:400">Monthly Testing Quantity Claim Summary</span></h1>
-  <div class="sub">Tự động gom dữ liệu từ Sand Cone &amp; Concrete · nhập tay các hạng mục khác</div>
+  <div class="sub">Tự động gom dữ liệu từ Sand Cone, K Cylinder, Concrete &amp; Grout · nhập tay các hạng mục khác</div>
   <div class="userbar">
     <div class="who" id="whoami">—</div>
     <div class="actions">
@@ -319,6 +319,8 @@ const db = firebase.firestore();
 
 function sandConeReportsCol(){ return db.collection('apps').doc('sandcone-test').collection('reports'); }
 function concreteReportsCol(){ return db.collection('apps').doc('concrete-test').collection('concrete_reports'); }
+function groutReportsCol(){ return db.collection('apps').doc('grout-test').collection('grout_reports'); }
+function cylinderReportsCol(){ return db.collection('apps').doc('drive-cylinder-test').collection('reports'); }
 function claimPriceListDoc(projectId){ return db.collection('apps').doc('claim-summary').collection('priceLists').doc(projectId); }
 function claimDraftDoc(projectId, monthKey){ return db.collection('apps').doc('claim-summary').collection('claims').doc(`${projectId}_${monthKey}`); }
 
@@ -443,6 +445,8 @@ const AUTO_SECTIONS = {
   fieldDensity: { title: 'FIELD DENSITY TEST', unit: 'Point' },
   compressiveStrengthCylinder: { title: 'CƯỜNG ĐỘ KHÁNG NÉN BÊ TÔNG XM (MẪU TRỤ)\nCOMPRESSIVE STRENGTH OF CONCRETE (CYLINDER)', unit: 'Set (03pcs)' },
   compressiveStrengthCube: { title: 'CƯỜNG ĐỘ KHÁNG NÉN BÊ TÔNG XM (MẪU LẬP PHƯƠNG)\nCOMPRESSIVE STRENGTH OF CONCRETE (CUBE)', unit: 'Set (03pcs)' },
+  fieldDensityCylinder: { title: 'DUNG TRỌNG HIỆN TRƯỜNG - DAO VÒNG\nFIELD DENSITY TEST (DRIVE CYLINDER)', unit: 'Point' },
+  compressiveStrengthGrout: { title: 'CƯỜNG ĐỘ KHÁNG NÉN VỮA GROUT\nCOMPRESSIVE STRENGTH OF GROUT', unit: 'Set (03pcs)' },
 };
 
 // So khớp tên dự án theo kiểu "chứa nhau", không cần y hệt từng chữ —
@@ -465,9 +469,14 @@ let diagRows = []; // toàn bộ báo cáo trong tháng (mọi dự án) — ngu
    nếu thuật toán đoán sai (dữ liệu người nhập có thể viết rất khác nhau,
    không thuật toán nào đoán đúng 100% mọi trường hợp). ---------------- */
 async function runDiagnostic(projectId, projectName, monthKey){
-  const [scSnap, ccSnap] = await Promise.all([
+  // Grout / K Cylinder: nếu Firestore Rules chưa cho đọc thì bỏ qua (không làm hỏng claim cũ)
+  const safeGet = (col, label) => col.orderBy('updatedAt','desc').limit(1500).get()
+    .catch(e => { console.warn('Không đọc được ' + label + ':', e.message); showToast('Không đọc được dữ liệu ' + label + ' (kiểm tra Firestore Rules).', true); return null; });
+  const [scSnap, ccSnap, kcSnap, grSnap] = await Promise.all([
     sandConeReportsCol().orderBy('updatedAt','desc').limit(1500).get(),
     concreteReportsCol().orderBy('updatedAt','desc').limit(1500).get(),
+    safeGet(cylinderReportsCol(), 'K Cylinder'),
+    safeGet(groutReportsCol(), 'Grout'),
   ]);
 
   diagRows = [];
@@ -499,6 +508,36 @@ async function runDiagnostic(projectId, projectName, monthKey){
         description: g.item || '(Chưa đặt tên hạng mục)',
         castDate: g.dateCast || '', testDate, quantity: 1, shape,
         groupKey: `${shape}__${(g.item||'').trim()}__${g.dateCast||''}__${testDate}`,
+      });
+    });
+  });
+  if(kcSnap) kcSnap.forEach(doc => {
+    const r = doc.data();
+    const testDate = r.testDate || '';
+    if(!testDate.startsWith(monthKey)) return;
+    const qty = (r.rows || []).length;
+    if(qty === 0) return;
+    const matches = (!!r.projectId && r.projectId === projectId) || namesLikelyMatch(r.project, projectName);
+    diagRows.push({
+      rowId: 'd' + (rid++), source: 'K Cylinder', date: testDate,
+      projectText: r.project || '(để trống)', hasProjectId: !!r.projectId, matches,
+      description: r.testingArea || r.location || r.description || '(Chưa đặt tên khu vực)',
+      castDate: '', testDate, quantity: qty, groupKey: null,
+    });
+  });
+  if(grSnap) grSnap.forEach(doc => {
+    const r = doc.data();
+    const matches = (!!r.projectId && r.projectId === projectId) || namesLikelyMatch(r.project, projectName);
+    (r.groups || []).forEach(g => {
+      const testDate = g.dateTest || '';
+      if(!testDate.startsWith(monthKey)) return;
+      const item = r.item || r.sampleType || '';
+      diagRows.push({
+        rowId: 'd' + (rid++), source: 'Grout', date: testDate,
+        projectText: r.project || '(để trống)', hasProjectId: !!r.projectId, matches,
+        description: item || '(Chưa đặt tên hạng mục)',
+        castDate: g.dateCast || '', testDate, quantity: 1,
+        groupKey: `grout__${item.trim()}__${g.dateCast||''}__${testDate}`,
       });
     });
   });
@@ -563,12 +602,23 @@ function buildAutoSectionsFromDiag(){
   });
   const csCylinderRows = Array.from(groupMapCylinder.values()).sort((a,b) => (a.testDate||'').localeCompare(b.testDate||''));
   const csCubeRows = Array.from(groupMapCube.values()).sort((a,b) => (a.testDate||'').localeCompare(b.testDate||''));
-  return { fdRows, csCylinderRows, csCubeRows };
+  const kcRows = checked.filter(r => r.source === 'K Cylinder').map(r => ({
+    id: 'kc_' + r.rowId, description: r.description, castDate: '', testDate: r.testDate, quantity: r.quantity,
+  })).sort((a,b) => (a.testDate||'').localeCompare(b.testDate||''));
+  const groutMap = new Map();
+  checked.filter(r => r.source === 'Grout').forEach(r => {
+    if(!groutMap.has(r.groupKey)){
+      groutMap.set(r.groupKey, { id: 'gr_' + r.groupKey, description: r.description, castDate: r.castDate, testDate: r.testDate, quantity: 0 });
+    }
+    groutMap.get(r.groupKey).quantity += 1;
+  });
+  const groutRows = Array.from(groutMap.values()).sort((a,b) => (a.testDate||'').localeCompare(b.testDate||''));
+  return { fdRows, csCylinderRows, csCubeRows, kcRows, groutRows };
 }
 
 function applyDiagnosticSelection(){
   if(!claimState) return;
-  const { fdRows, csCylinderRows, csCubeRows } = buildAutoSectionsFromDiag();
+  const { fdRows, csCylinderRows, csCubeRows, kcRows, groutRows } = buildAutoSectionsFromDiag();
   claimState.sections = claimState.sections.filter(s => s.source === 'manual');
   if(csCubeRows.length){
     claimState.sections.unshift({ key:'compressiveStrengthCube', title: AUTO_SECTIONS.compressiveStrengthCube.title, unit: AUTO_SECTIONS.compressiveStrengthCube.unit, source:'auto', rows: csCubeRows });
@@ -579,9 +629,17 @@ function applyDiagnosticSelection(){
   if(fdRows.length){
     claimState.sections.unshift({ key:'fieldDensity', title: AUTO_SECTIONS.fieldDensity.title, unit: AUTO_SECTIONS.fieldDensity.unit, source:'auto', rows: fdRows });
   }
+  // K Cylinder + Grout: chèn ngay sau các mục tự động có sẵn, trước các mục nhập tay
+  let autoIdx = claimState.sections.filter(s => s.source === 'auto').length;
+  if(kcRows.length){
+    claimState.sections.splice(autoIdx++, 0, { key:'fieldDensityCylinder', title: AUTO_SECTIONS.fieldDensityCylinder.title, unit: AUTO_SECTIONS.fieldDensityCylinder.unit, source:'auto', rows: kcRows });
+  }
+  if(groutRows.length){
+    claimState.sections.splice(autoIdx++, 0, { key:'compressiveStrengthGrout', title: AUTO_SECTIONS.compressiveStrengthGrout.title, unit: AUTO_SECTIONS.compressiveStrengthGrout.unit, source:'auto', rows: groutRows });
+  }
   renderPriceList();
   renderClaimTable();
-  showToast(`Đã áp dụng: ${fdRows.length} dòng Field Density, ${csCylinderRows.length} dòng Cylinder, ${csCubeRows.length} dòng Cube.`);
+  showToast(`Đã áp dụng: ${fdRows.length} Field Density, ${kcRows.length} K Cylinder, ${csCylinderRows.length} Cylinder, ${csCubeRows.length} Cube, ${groutRows.length} Grout.`);
 }
 
 async function aggregateClaim(){
@@ -594,7 +652,7 @@ async function aggregateClaim(){
 
   try{
     await runDiagnostic(currentProjectId, projectName, monthKey);
-    const { fdRows, csCylinderRows, csCubeRows } = buildAutoSectionsFromDiag();
+    const { fdRows, csCylinderRows, csCubeRows, kcRows, groutRows } = buildAutoSectionsFromDiag();
 
     const draftSnap = await claimDraftDoc(currentProjectId, monthKey).get();
     const draft = draftSnap.exists ? draftSnap.data() : null;
@@ -612,6 +670,12 @@ async function aggregateClaim(){
     if(csCubeRows.length){
       sections.push({ key:'compressiveStrengthCube', title: AUTO_SECTIONS.compressiveStrengthCube.title, unit: AUTO_SECTIONS.compressiveStrengthCube.unit, source:'auto', rows: csCubeRows });
     }
+    if(kcRows.length){
+      sections.push({ key:'fieldDensityCylinder', title: AUTO_SECTIONS.fieldDensityCylinder.title, unit: AUTO_SECTIONS.fieldDensityCylinder.unit, source:'auto', rows: kcRows });
+    }
+    if(groutRows.length){
+      sections.push({ key:'compressiveStrengthGrout', title: AUTO_SECTIONS.compressiveStrengthGrout.title, unit: AUTO_SECTIONS.compressiveStrengthGrout.unit, source:'auto', rows: groutRows });
+    }
     if(draft && draft.manualSections){
       draft.manualSections.forEach(ms => sections.push({ ...ms, source:'manual' }));
     }
@@ -627,10 +691,10 @@ async function aggregateClaim(){
     document.getElementById('claimTableCard').style.display = 'block';
     renderPriceList();
     renderClaimTable();
-    if(fdRows.length === 0 && csCylinderRows.length === 0 && csCubeRows.length === 0){
+    if(fdRows.length === 0 && csCylinderRows.length === 0 && csCubeRows.length === 0 && kcRows.length === 0 && groutRows.length === 0){
       showToast(`Không tìm thấy báo cáo nào khớp dự án "${projectName}" trong tháng ${monthKey}. Xem bảng Chẩn đoán bên dưới, tick chọn tay nếu cần.`, true);
     } else {
-      showToast(`Đã tổng hợp: ${fdRows.length} dòng Field Density, ${csCylinderRows.length} dòng Cylinder, ${csCubeRows.length} dòng Cube.`);
+      showToast(`Đã tổng hợp: ${fdRows.length} Field Density, ${kcRows.length} K Cylinder, ${csCylinderRows.length} Cylinder, ${csCubeRows.length} Cube, ${groutRows.length} Grout.`);
     }
   }catch(e){
     console.error(e);
