@@ -725,10 +725,15 @@ function setEditingUI(on){
 function buildPayload(){
   const data = collectFormData();
   if(!data.project){ toast('Vui lòng nhập tên Công trình / Project trước khi lưu.'); return null; }
+  const liveEmail = ((auth.currentUser && auth.currentUser.email) || '').toLowerCase();
+  if(!liveEmail){ toast('Bạn đã bị đăng xuất, vui lòng đăng nhập lại.'); return null; }
   return {
     ...data,
+    projectName: data.project || null,
+    savedByEmail: liveEmail,
+    savedByName: (currentUserData && currentUserData.displayName) || liveEmail,
     updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
-    updatedBy: currentUserData ? currentUserData.email : null,
+    updatedBy: liveEmail,
   };
 }
 // Lưu mới — luôn tạo hồ sơ MỚI (giống Concrete / Sand Cone)
