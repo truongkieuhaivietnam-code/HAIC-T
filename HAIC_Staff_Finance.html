@@ -2572,11 +2572,62 @@ function reportPersistFailure(err) {
   }
 }
 
+// ===================== GHI AN TOÀN (GỘP, KHÔNG GHI ĐÈ MÙ) =====================
+// SỬA LỖI "ĐỀ XUẤT TẠM ỨNG LÚC CÓ LÚC KHÔNG" (2026-12-09): trước đây mỗi lần lưu
+// là .set(STORE, {merge:false}) — ghi đè NGUYÊN document bằng bản trong bộ nhớ
+// của tab. Nếu 2 người lưu cùng lúc (hoặc 1 tab chưa kịp nhận bản mới), người
+// lưu SAU xoá mất bản ghi người lưu TRƯỚC vừa thêm (Telegram đã gửi nhưng dữ
+// liệu mất). Giờ mỗi lần lưu chạy trong 1 TRANSACTION: đọc bản trên server,
+// giữ lại mọi bản ghi do người khác THÊM MỚI (id chưa từng có trong bản tab này
+// đã đồng bộ), rồi mới ghi. Bản ghi tab này chủ động xoá thì vẫn xoá được.
+const MERGE_ARRAYS = ["users","transactions","advances","customers","subcontractors","projects","cashPlans","notifications","auditLog"];
+let syncedIds = {};
+function snapshotIds(data) {
+  MERGE_ARRAYS.forEach(k => {
+    const arr = data && Array.isArray(data[k]) ? data[k] : [];
+    syncedIds[k] = new Set(arr.filter(x => x && x.id).map(x => x.id));
+  });
+}
+function writeMerged() {
+  const ref = db.collection(COLLECTION_NAME).doc("main");
+  lastSyncedSavedAt = STORE._savedAt || null; // bản của chính tab này, không cần áp dụng lại khi snapshot về
+  let recovered = 0;
+  return db.runTransaction(async tx => {
+    recovered = 0;
+    const snap = await tx.get(ref);
+    const remote = snap.exists ? (snap.data() || {}) : {};
+    const out = sanitizeForFirestore(STORE);
+    MERGE_ARRAYS.forEach(k => {
+      const local = Array.isArray(out[k]) ? out[k] : [];
+      const have = new Set(local.filter(x => x && x.id).map(x => x.id));
+      const known = syncedIds[k] || new Set();
+      const extra = (Array.isArray(remote[k]) ? remote[k] : []).filter(x => x && x.id && !have.has(x.id) && !known.has(x.id));
+      if (extra.length) { out[k] = local.concat(extra); recovered += extra.length; }
+    });
+    tx.set(ref, out);
+    return out;
+  }).then(out => {
+    snapshotIds(out);
+    if (recovered > 0) {
+      STORE = out;
+      ensureStructure();
+      lsSaveAll(STORE);
+      console.log(`🛡️ Đã giữ lại ${recovered} bản ghi do người khác vừa thêm (tránh bị ghi đè).`);
+      try { renderAll(); } catch (e) {}
+    }
+  }).catch(err => {
+    // Mất mạng: transaction không xếp hàng được -> quay về ghi thường (Firestore tự xếp hàng chờ có mạng)
+    if (err && (err.code === "unavailable" || !navigator.onLine)) {
+      return ref.set(sanitizeForFirestore(STORE), { merge: false });
+    }
+    throw err;
+  });
+}
+
 function flushPersist() {
   if (!firebaseReady || !db) return Promise.resolve();
   try {
-    const p = db.collection(COLLECTION_NAME).doc("main")
-      .set(sanitizeForFirestore(STORE), { merge: false })
+    const p = writeMerged()
       .catch(err => { reportPersistFailure(err); });
     pendingPersistFlush = p;
     p.finally(() => { if (pendingPersistFlush === p) pendingPersistFlush = null; });
@@ -2650,7 +2701,7 @@ function persistNow() {
     // bật lại nút). Bọc try/catch ở đây để LUÔN trả về Promise, dù thành
     // công hay thất bại kiểu gì.
     try {
-      const firestoreWrite = db.collection(COLLECTION_NAME).doc("main").set(sanitizeForFirestore(STORE), { merge: false });
+      const firestoreWrite = writeMerged();
       pendingPersistFlush = firestoreWrite;
       firestoreWrite.finally(() => { if (pendingPersistFlush === firestoreWrite) pendingPersistFlush = null; });
       const timeout = new Promise((_, reject) =>
@@ -2700,11 +2751,13 @@ function initRealtimeSync(onUpdate) {
     if (!snap.exists) {
       // First time — push local defaults to Firestore
       docRef.set(STORE);
+      snapshotIds(STORE);
       lastSyncedSavedAt = STORE._savedAt || null;
     } else {
       const remote = snap.data();
       if (remote) {
         STORE = remote;
+        snapshotIds(remote);
         ensureStructure();
         lsSaveAll(STORE);
         lastSyncedSavedAt = remote._savedAt || null;
@@ -2725,6 +2778,7 @@ function initRealtimeSync(onUpdate) {
       if (remote._savedAt && remote._savedAt === lastSyncedSavedAt) return;
 
       STORE = remote;
+      snapshotIds(remote);
       ensureStructure();
       lsSaveAll(STORE);
       lastSyncedSavedAt = remote._savedAt || null;
@@ -2783,6 +2837,7 @@ document.addEventListener("visibilitychange", () => {
       if (!remote) return;
       if (remote._savedAt && remote._savedAt === lastSyncedSavedAt) return;
       STORE = remote;
+      snapshotIds(remote);
       ensureStructure();
       lsSaveAll(STORE);
       lastSyncedSavedAt = remote._savedAt || null;
